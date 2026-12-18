@@ -214,6 +214,7 @@ namespace Network
                     TranscientPacket    = -8,   //!< A transcient packet was captured and need to be processed first
                     WaitingForResult    = -9,   //!< The available answer is not ready yet, need to call again later on
                     StorageError        = -10,  //!< Can't store the value as expected
+                    ConstraintViolated  = -11,  //!< Some runtime based protocol constraint were violated (for example: packet larger than the broker accept, too many packets in flight...) 
 
                     UnknownError        = -1,   //!< An unknown error happened (or the developer was too lazy to create a valid entry in this table...)
                 };

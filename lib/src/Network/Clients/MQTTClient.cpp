@@ -802,6 +802,8 @@ namespace Network { namespace Client {
         {
             // Ok, setting are done, let's build this packet now
             uint32 packetSize = packet.computePacketSize();
+            if (packetSize > maxPacketSize)
+                return ErrorType::ConstraintViolated;
             DeclareStackHeapBuffer(buffer, packetSize, StackSizeAllocationLimit);
             if (packet.copyInto(buffer) != packetSize)
                 return ErrorType::UnknownError;
