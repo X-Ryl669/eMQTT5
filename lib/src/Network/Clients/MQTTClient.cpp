@@ -1107,6 +1107,11 @@ namespace Network { namespace Client {
                     default: break;
                     }
                 }
+                
+#if MQTTAvoidValidation != 1
+                cb->brokerConstraints(maxPacketSize, keepAlive);
+#endif
+
 #if MQTTUseAuth == 1
                 if (packet.fixedVariableHeader.reasonCode == Protocol::MQTT::V5::NotAuthorized
                  || packet.fixedVariableHeader.reasonCode == Protocol::MQTT::V5::BadAuthenticationMethod)
