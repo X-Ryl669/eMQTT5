@@ -260,7 +260,7 @@ namespace Protocol
                 void swapNetwork() { length = BigEndian(length); }
             };
 
-            /** A string that's memory managed itself */
+            /** A string that's memory managed itself, the data isn't zero terminated like a C string */
             struct DynamicString Final : public Serializable
             {
                 /** The string length in bytes */
@@ -308,7 +308,7 @@ namespace Protocol
                 DynamicString(const DynamicString & other) : length(other.length), data((char*)Platform::malloc(length)) { memcpy(data, other.data, length); }
 #if HasCPlusPlus11 == 1
                 /** Move constructor */
-                DynamicString(DynamicString && other) : length(std::move(other.length)), data(std::move(other.data)) { }
+                DynamicString(DynamicString && other) : length(std::move(other.length)), data(std::move(other.data)) { other.data = 0; other.length = 0; }
 #endif
                 /** Destructor */
                 ~DynamicString() { Platform::free(data); length = 0; }
@@ -321,7 +321,9 @@ namespace Protocol
                 /** Copy operator */
                 DynamicString & operator = (const DynamicString & other) { if (this != &other) { this->~DynamicString(); length = other.length; data = (char*)Platform::malloc(length); memcpy(data, other.data, length); } return *this; }
                 /** Copy operator */
-                void from(const char * str, const size_t len = 0) { this->~DynamicString(); length = len ? len : (strlen(str)+1); data = (char*)Platform::malloc(length); memcpy(data, str, length); data[length - 1] = 0; }
+                void from(const char * str, const size_t len) { this->~DynamicString(); length = len; data = (char*)Platform::malloc(length); memcpy(data, str, length); }
+                /** Copy operator */
+                void from(const char * str) { this->~DynamicString(); length = strlen(str); data = (char*)Platform::malloc(length); memcpy(data, str, length); }
 
             };
 
@@ -417,14 +419,14 @@ namespace Protocol
                 void dump(MQTTString & out, const int indent = 0) { out += MQTTStringPrintf("%*sBin (%d bytes):", (int)indent, "", (int)length); MQTTHexDump(out, data, length); out += "\n"; }
 #endif
                 /** Copy operator */
-                DynamicBinaryData & operator = (const DynamicBinaryData & other) { if (this != &other) this->~DynamicBinaryData(); new(this) DynamicBinaryData(other); return *this; }
+                DynamicBinaryData & operator = (const DynamicBinaryData & other) { if (this != &other) { this->~DynamicBinaryData(); new(this) DynamicBinaryData(other); } return *this; }
                 /** Construct from a memory block */
                 DynamicBinaryData(const uint16 length = 0, const uint8 * block = 0) : length(length), data(length ? (uint8*)Platform::malloc(length) : (uint8*)0) { memcpy(data, block, length); }
                 /** Copy constructor */
                 DynamicBinaryData(const DynamicBinaryData & other) : length(other.length), data(length ? (uint8*)Platform::malloc(length) : (uint8*)0) { memcpy(data, other.data, length); }
 #if HasCPlusPlus11 == 1
                 /** Move constructor */
-                DynamicBinaryData(DynamicBinaryData && other) : length(std::move(other.length)), data(std::move(other.data)) { }
+                DynamicBinaryData(DynamicBinaryData && other) : length(std::move(other.length)), data(std::move(other.data)) { other.data = 0; other.length = 0; }
 #endif
                 /** Destructor */
                 ~DynamicBinaryData() { Platform::free(data); length = 0; }
@@ -546,7 +548,9 @@ namespace Protocol
             };
 
             /** A read only dynamic dynamic binary data, without self managed memory.
-                This is used to avoid copying a binary data buffer when only a pointer is required. */
+                This is used to avoid copying a binary data buffer when only a pointer is required.
+                Notice that length is stored here as 32 bits, but the protocol expect 16 bits here, so the maximum size when serialized to/from is 64KB.
+                The class can be used in other context that serialization where more than 64KB can be used. */
             struct DynamicBinDataView Final : public Serializable, public SerializableVisitor<DynamicBinDataView>
             {
                 /** The string length in bytes */
@@ -560,7 +564,7 @@ namespace Protocol
                 /** Copy the value into the given buffer.
                     @param buffer   A pointer to an allocated buffer that's at least 4 bytes long
                     @return The number of bytes used in the buffer */
-                uint32 copyInto(uint8 * buffer) const { uint16 size = BigEndian((uint16)length); memcpy(buffer, &size, 2); memcpy(buffer+2, data, (uint16)length); return length + 2; }
+                uint32 copyInto(uint8 * buffer) const { uint16 len = length < 65535 ? (uint16)length : (uint16)65535; uint16 size = BigEndian(len); memcpy(buffer, &size, 2); memcpy(buffer+2, data, len); return len + 2; }
                 /** Read the value from a buffer.
                     @param buffer       A pointer to an allocated buffer that's at least 4 bytes long
                     @param bufLength    The length of the buffer in bytes
@@ -1132,8 +1136,10 @@ namespace Protocol
             struct VisitorVariant
             {
             private:
-                /** Where the buffer for the visitor is being build */
-                uint8 buffer[PrivateRegistry::MaxVisitorsSize::Size];
+                /** Where the buffer for the visitor is being build.
+                    The visitors placement-new'd here hold a vtable pointer and data pointers, so the
+                    storage must be pointer aligned (none of the variant types need stricter alignment). */
+                alignas(void *) uint8 buffer[PrivateRegistry::MaxVisitorsSize::Size];
                 /** The visitor type */
                 uint8 type;
 
@@ -2117,11 +2123,11 @@ namespace Protocol
                     Properties * ret = new Properties();
                     ret->length = length;
                     const PropertyBase * n = head;
-                    PropertyBase * & m = ret->head;
+                    PropertyBase ** m = &ret->head;
                     while (n)
                     {
-                        m = n->clone();
-                        m = m->next;
+                        *m = n->clone();
+                        m = &(*m)->next;
                         n = n->next;
                     }
                     return ret;

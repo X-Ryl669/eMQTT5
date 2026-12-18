@@ -96,7 +96,7 @@ namespace Network { namespace Client {
         inline bool releaseID(uint32 ID)    { return clearSetID(0, (uint32)ID); }
         inline uint8 end() const            { return maxID; }
         inline uint8 packetsCount() const   { return maxID / 3; }
-        inline void reset()                 { memset(packetsID(), 0, maxID * 3 * sizeof(uint32)); }
+        inline void reset()                 { memset(packetsID(), 0, maxID * sizeof(uint32)); }
         inline uint32 packetID(uint8 i) const { return packetsID()[i]; }
         inline uint8 countSentID() const    {
             uint8 count = 0;
@@ -106,7 +106,7 @@ namespace Network { namespace Client {
             return count;
         }
 
-        Buffers(uint32 size, uint32 maxID) : size(size), buffer((uint8*)::calloc(size + maxID * 3 * sizeof(uint32), 1)), maxID((uint8)(maxID * 3)) {}
+        Buffers(uint32 size, uint32 maxID) : size(size), buffer((uint8*)::calloc(size + maxID * 3 * sizeof(uint32), 1)), maxID((uint8)(maxID < 85 ? maxID * 3 : 255)) {}
         ~Buffers() { ::free(buffer); buffer = 0; size = 0; maxID = 0; }
 
         uint32  size;
@@ -169,18 +169,22 @@ namespace Network { namespace Client {
         inline void set(uint16 ID, uint32 size, uint32 pos) { this->ID = ID; this->size = size; this->pos = pos; }
         PacketBookmark(uint16 ID = 0, uint32 size = 0, uint32 pos = 0) : ID(ID), size(size), pos(pos) {}
     };
+
     struct RingBufferStorage::Impl
     {
         /** Read and write pointer in the ring buffer */
         uint32           r, w;
-        /** Buffer size minus 1 in bytes */
-        const uint32     sm1;
+        /** The buffer size in bytes. */
+        const uint32     bufferSize;
         /** The buffer to write packets into */
         uint8 *          buffer;
         /** The metadata about the packets */
         PacketBookmark * packets;
         /** Maximum number of packets in the metadata array */
         uint8            packetsCount;
+
+        /** Reduce a value that's in [0, 2*bufferSize) back into [0, bufferSize) */
+        inline uint32 wrap(uint32 v) const { return v >= bufferSize ? v - bufferSize : v; }
 
         /** Find the packet with the given ID */
         uint8 findID(uint32 ID)
@@ -192,27 +196,27 @@ namespace Network { namespace Client {
         }
 
         /** Get the consumed size in the buffer */
-        inline uint32 getSize() const { return w >= r ? w - r : (sm1 - r + w + 1); }
-        /** Get the available size in the buffer */
-        inline uint32 freeSize() const { return sm1 - getSize(); }
+        inline uint32 getSize() const { return w >= r ? w - r : (bufferSize - r + w); }
+        /** Get the available size in the buffer (one byte is kept free to tell full from empty) */
+        inline uint32 freeSize() const { return bufferSize - 1 - getSize(); }
 
         /** Add a packet to this buffer (no allocation is done at this time) */
         bool save(const uint16 packetID, const uint8 * packet, uint32 size)
         {
-            // Check we can fit the packet
-            if (size > sm1 || freeSize() < size) return false;
+            // Check we can fit the packet (one byte is kept free, so the usable capacity is bufferSize - 1)
+            if (size >= bufferSize || freeSize() < size) return false;
             // Check if we have a free space for storing the packet's information
             uint8 i = findID(0);
             if (i == packetsCount) return false;
 
-            const uint32 part1 = min(size, sm1 - w + 1);
+            const uint32 part1 = min(size, bufferSize - w);
             const uint32 part2 = size - part1;
 
             memcpy((buffer + w), packet, part1);
             memcpy((buffer), packet + part1, part2);
 
             packets[i].set(packetID, size, w);
-            w = (w + size) & sm1;
+            w = wrap(w + size);
             return true;
         }
         /** Get a packet from the buffer.
@@ -228,7 +232,7 @@ namespace Network { namespace Client {
 
             // Check if the packet is split
             packetHead = buffer + packets[i].pos;
-            sizeHead = min(packets[i].size, (sm1 - packets[i].pos + 1));
+            sizeHead = min(packets[i].size, (bufferSize - packets[i].pos));
             sizeTail = packets[i].size - sizeHead;
             packetTail = buffer;
             return true;
@@ -246,11 +250,11 @@ namespace Network { namespace Client {
             // and in that case, we just need to advance the read position.
             // Either it's in the middle of the ring buffer and we need to move all the data around to remove it
             // Let's deal with the former case first
-            uint32 pos = packet.pos, size = packet.size, end = (packet.pos + packet.size) & sm1;
+            uint32 pos = packet.pos, size = packet.size, end = wrap(packet.pos + packet.size);
             packet.set(0, 0, 0);
             if (pos == r)
             {
-                r = (r + size) & sm1;
+                r = wrap(r + size);
                 return true;
             }
 
@@ -280,7 +284,7 @@ namespace Network { namespace Client {
             // We have to perform move a to p, move b to buffer.end - a.size and move c to buffer begin
 
             // It's hard to think without unwrapping the buffer, so let's imagine we are doing so (we'll rewrap after discussion)
-            // Let's set w' = w+sm1+1, e' = e + (sm1 - 1)
+            // Let's set w' = w+bufferSize, e' = e + bufferSize
             // It'll lead to this diagram:
             //  bbbbccw  r p   eaaaaaaaaa BBBBCCW       with p/e (pos/end) and a / b / c the next packet
             //        |  | |   |                |
@@ -294,13 +298,13 @@ namespace Network { namespace Client {
             //      |  |    |    | |
             // [-------------------------:-------------------------]
             // In that case, we are doing a single memory move operation here, but we simply wrap the position
-            uint32 s = sm1 + 1, W = w < pos ? w + s : w, E = end < pos ? end + s : end;
+            uint32 s = bufferSize, W = w < pos ? w + s : w, E = end < pos ? end + s : end;
 
             for (uint32 u = 0; u < W - E; u++)
-                buffer[(u + pos) & sm1] = buffer[(u + pos + size) & sm1];
+                buffer[(u + pos) % bufferSize] = buffer[(u + pos + size) % bufferSize];
 
-            // Adjust the new write position
-            w = (W - size) & sm1;
+            // Adjust the new write position (W - size is always >= 0 and < 2*bufferSize here)
+            w = wrap(W - size);
 
             // We can split the packets in 2 cases: before or after the packet to remove.
             // We'll iterate each packet and decide if we need to move it (it's after the packet to remove)
@@ -316,9 +320,9 @@ namespace Network { namespace Client {
                     PacketBookmark & iter = packets[j];
                     if (iter.pos == end)
                     {
-                        end = (iter.pos + iter.size) & sm1;
+                        end = wrap(iter.pos + iter.size);
                         iter.pos = pos;
-                        pos = (iter.pos + iter.size) & sm1;
+                        pos = wrap(iter.pos + iter.size);
                         continueSearching = true;
                         break;
                     }
@@ -335,7 +339,7 @@ namespace Network { namespace Client {
             {
                 const PacketBookmark & i = packets[j];
                 if (!i.ID) continue;
-                const uint32 end = (i.pos + i.size) & sm1;
+                const uint32 end = wrap(i.pos + i.size);
                 if (end == w) continue;
                 // Find if any packet starts with the next slot
                 bool found = false;
@@ -359,14 +363,18 @@ namespace Network { namespace Client {
         }
   #endif
 
-        Impl(size_t size, uint8 * buffer, uint8 packetsCount, PacketBookmark * packets) : r(0), w(0), sm1(size - 1), buffer(buffer), packets(packets), packetsCount(packetsCount) {}
+        Impl(size_t size, uint8 * buffer, uint8 packetsCount, PacketBookmark * packets) : r(0), w(0), bufferSize((uint32)size), buffer(buffer), packets(packets), packetsCount(packetsCount) {}
     };
 
-    /** Helper function to perform a single allocation for all data so it avoids stressing the allocator */
+    /** Helper function to perform a single allocation for all data so it avoids stressing the allocator.
+        The PacketBookmark array is placed right after the Impl (both start aligned) and the raw byte
+        buffer goes last, so the metadata stays correctly aligned whatever the buffer size. */
     static RingBufferStorage::Impl * allocImpl(const uint32 bufferSize, const uint32 maxPacketCount)
     {
-        uint8 * p = (uint8*)::calloc(1, sizeof(RingBufferStorage::Impl) + bufferSize + maxPacketCount * sizeof(PacketBookmark));
-        return new (p) RingBufferStorage::Impl(bufferSize, p + sizeof(RingBufferStorage::Impl), maxPacketCount, (PacketBookmark*)(p + sizeof(RingBufferStorage::Impl) + bufferSize));
+        uint8 * p = (uint8*)::calloc(1, sizeof(RingBufferStorage::Impl) + maxPacketCount * sizeof(PacketBookmark) + bufferSize);
+        PacketBookmark * packets = (PacketBookmark*)(p + sizeof(RingBufferStorage::Impl));
+        uint8 * buffer = (uint8*)(packets + maxPacketCount);
+        return new (p) RingBufferStorage::Impl(bufferSize, buffer, maxPacketCount, packets);
     }
 
     bool RingBufferStorage::savePacketBuffer(const uint16 packetID, const uint8 * buffer, const uint32 size) { return impl->save(packetID, buffer, size); }
@@ -376,7 +384,7 @@ namespace Network { namespace Client {
         return impl->load(packetID, bufferHead, sizeHead, bufferTail, sizeTail);
     }
 
-    /** The ring buffer storage size. Must be a power of 2 */
+    /** The ring buffer storage size, in bytes. It doesn't have to be a power of 2 anyway */
     RingBufferStorage::RingBufferStorage(const size_t bufferSize, const size_t maxPacketCount) : impl(allocImpl(bufferSize, maxPacketCount)) {}
     RingBufferStorage::~RingBufferStorage() { ::free0(impl); }
 #endif
@@ -535,7 +543,7 @@ namespace Network { namespace Client {
 #if MQTTQoSSupportLevel == 1
                storage(storage),
 #endif
-               recvState(Ready), maxPacketSize(65535), available(0), buffers(max(callback->maxPacketSize(), (uint32)8UL), min(callback->maxUnACKedPackets(), (uint32)127UL)),
+               recvState(Ready), maxPacketSize(65535), available(0), buffers(max(callback->maxPacketSize(), (uint32)8UL), min(callback->maxUnACKedPackets(), (uint32)85UL)),
                packetExpectedVBSize(Protocol::MQTT::Common::VBInt(max(callback->maxPacketSize(), (uint32)8UL)).getSize()), state(State::Unknown), errored(true)
         {
 #if MQTTQoSSupportLevel == 1
@@ -642,27 +650,29 @@ namespace Network { namespace Client {
             {
             case Ready:
             case GotType:
-            {   // Here, make sure we only fetch the length first
-                // The minimal size is 2 bytes for PINGRESP, DISCONNECT and AUTH.
-                // Because of this, we can't really outsmart the system everytime
-                ret = that()->recv((char*)&buffers.recvBuffer()[available], 2 - available, timeout);
-                if (ret > 0) available += ret;
-                // Deal with timeout first
-                if (timeout == 0) return -2;
-                // Deal with socket errors here
-                if (ret <= 0) return -1;
-                // In case of partial receiving, let's act like a timeout anyway
-                if (available < 2) return -2;
-                // Depending on the packet type, let's wait for more data
-                if (buffers.recvBuffer()[0] < 0xD0 || buffers.recvBuffer()[1]) // Below ping response or packet size larger than 2 bytes
+            {   // Make sure we have the fixed header byte and at least the first length byte.
+                // The minimal packet size is 2 bytes (PINGRESP, DISCONNECT and AUTH).
+                if (available < 2)
                 {
-                    int querySize = (packetExpectedVBSize + 1) - available;
-                    ret = that()->recv((char*)&buffers.recvBuffer()[available], querySize, timeout);
+                    ret = that()->recv((char*)&buffers.recvBuffer()[available], 2 - available, timeout);
                     if (ret > 0) available += ret;
                     // Deal with timeout first
                     if (timeout == 0) return -2;
                     // Deal with socket errors here
-                    if (ret < 0) return ret;
+                    if (ret <= 0) return -1;
+                    // In case of partial receiving, let's act like a timeout anyway
+                    if (available < 2) return -2;
+                }
+                // Fetch the remaining bytes of the remaining-length variable byte integer, one byte
+                // at a time while the continuation bit is set. Never read past the length field.
+                while ((buffers.recvBuffer()[available - 1] & 0x80) && available < (uint32)(packetExpectedVBSize + 1))
+                {
+                    ret = that()->recv((char*)&buffers.recvBuffer()[available], 1, timeout);
+                    if (ret > 0) available += ret;
+                    // Deal with timeout first (state and received bytes are preserved, we resume on the next call)
+                    if (timeout == 0) return -2;
+                    // Deal with socket errors here (ret == 0 means the peer closed the connection)
+                    if (ret <= 0) return -1;
                 }
 
                 recvState = GotLength;
@@ -687,6 +697,8 @@ namespace Network { namespace Client {
             }
             uint32 remainingLength = len;
             uint32 totalPacketSize = remainingLength + 1 + len.getSize();
+            if (totalPacketSize > buffers.size || available > totalPacketSize) return 0; // Packet exceeds the receive buffer, it's a protocol error
+
             ret = totalPacketSize == available ? 0 : that()->recv((char*)&buffers.recvBuffer()[available], (totalPacketSize - available), timeout);
             if (ret > 0) available += ret;
             if (timeout == 0) return -2;
@@ -730,7 +742,7 @@ namespace Network { namespace Client {
             if (getLastPacketType() != type) return -3;
 
             // Seems to be the expected type, let's unserialize it
-            uint32 r = packet.readFrom(buffers.recvBuffer(), buffers.size);
+            uint32 r = packet.readFrom(buffers.recvBuffer(), available);
             if (Protocol::MQTT::Common::isError(r)) return -4; // Parsing error
 
             // Done with receiving the packet let's remember it
@@ -799,7 +811,7 @@ namespace Network { namespace Client {
             // Check for saving publish packet if required
             if (isPublish)
             {
-                Protocol::MQTT::V5::PublishPacket publish = (Protocol::MQTT::V5::PublishPacket&)packet;
+                const Protocol::MQTT::V5::PublishPacket & publish = (const Protocol::MQTT::V5::PublishPacket&)packet;
                 uint8 QoS = publish.header.getQoS();
                 if (QoS > 0) {
                     uint16 packetID = publish.fixedVariableHeader.packetID;
@@ -1145,7 +1157,7 @@ namespace Network { namespace Client {
                             if (ErrorType ret = dealWithNoise())
                                 return ret;
                         }
-                        if (i == buffers.end()) break;
+                        if (i == buffers.end() - 1) break;
                         i++; // This works because the buffers is a ring buffer, so when an ID is released in the dealWithNoise() above, the
                              // position of the next ID don't move. At this step, any new ID will be processed later on.
                     }

@@ -23,15 +23,18 @@ struct PacketBookmark
 struct Impl
 {
     uint32           r, w;
-    const uint32     sm1; // Size minus 1
+    const uint32     bufferSize; // Total buffer size in bytes (need not be a power of 2)
     uint8 *          buffer;
     PacketBookmark * packets;
     uint8            packetsCount;        // Number of packets in the buffer
 
+    // Reduce a value in [0, 2*bufferSize) back into [0, bufferSize)
+    inline uint32 wrap(uint32 v) const { return v >= bufferSize ? v - bufferSize : v; }
+
     // Used to map indexes circularly
     inline uint32 realIndex(uint32 iter) const
     {
-        return (r + iter) & sm1;
+        return wrap(r + iter);
     }
 
     uint8 findID(uint32 ID)
@@ -50,27 +53,27 @@ struct Impl
     }
 
     /** Get the consumed size in the buffer */
-    inline uint32 getSize() const { return w >= r ? w - r : (sm1 - r + w + 1); }
+    inline uint32 getSize() const { return w >= r ? w - r : (bufferSize - r + w); }
     /** Get the available size in the buffer */
-    inline uint32 freeSize() const { return sm1 - getSize(); }
+    inline uint32 freeSize() const { return bufferSize - 1 - getSize(); }
 
     /** Add a packet to this buffer (no allocation is done at this time) */
     bool save(const uint16 packetID, const uint8 * packet, uint32 size)
     {
         // Check we can fit the packet
-        if (size > sm1 || freeSize() < size) return false;
+        if (size >= bufferSize || freeSize() < size) return false;
         // Check if we have a free space for storing the packet's information
         uint8 i = findID(0);
         if (i == packetsCount) return false;
 
-        const uint32 part1 = min(size, sm1 - w + 1);
+        const uint32 part1 = min(size, bufferSize - w);
         const uint32 part2 = size - part1;
 
         memcpy((buffer + w), packet, part1);
         memcpy((buffer), packet + part1, part2);
 
         packets[i].set(packetID, size, w);
-        w = (w + size) & sm1;
+        w = wrap(w + size);
         return true;
     }
     /** Get a packet from the buffer.
@@ -87,7 +90,7 @@ struct Impl
 
         // Check if the packet is split
         packetHead = buffer + packets[i].pos;
-        sizeHead = min(packets[i].size, (sm1 - packets[i].pos + 1));
+        sizeHead = min(packets[i].size, (bufferSize - packets[i].pos));
         sizeTail = packets[i].size - sizeHead;
         packetTail = buffer;
         return true;
@@ -105,11 +108,11 @@ struct Impl
         // and in that case, we just need to advance the read position.
         // Either it's in the middle of the ring buffer and we need to move all the data around to remove it
         // Let's deal with the former case first
-        uint32 pos = packet.pos, size = packet.size, end = (packet.pos + packet.size) & sm1;
+        uint32 pos = packet.pos, size = packet.size, end = wrap(packet.pos + packet.size);
         packet.set(0, 0, 0);
         if (pos == r)
         {
-            r = (r + size) & sm1;
+            r = wrap(r + size);
             return true;
         }
 
@@ -139,7 +142,7 @@ struct Impl
         // We have to perform move a to p, move b to buffer.end - a.size and move c to buffer begin
 
         // It's hard to think without unwrapping the buffer, so let's imagine we are doing so (we'll rewrap after discussion)
-        // Let's set w' = w+sm1+1, e' = e + (sm1 - 1)
+        // Let's set w' = w+bufferSize, e' = e + bufferSize
         // It'll lead to this diagram:
         //  bbbbccw  r p   eaaaaaaaaa BBBBCCW       with p/e (pos/end) and a / b / c the next packet
         //        |  | |   |                |
@@ -153,13 +156,13 @@ struct Impl
         //      |  |    |    | |
         // [-------------------------:-------------------------]
         // In that case, we are doing a single memory move operation here, but we simply wrap the position
-        uint32 s = sm1 + 1, W = w < pos ? w + s : w, E = end < pos ? end + s : end;
+        uint32 s = bufferSize, W = w < pos ? w + s : w, E = end < pos ? end + s : end;
 
         for (uint32 u = 0; u < W - E; u++)
-            buffer[(u + pos) & sm1] = buffer[(u + pos + size) & sm1];
+            buffer[(u + pos) % bufferSize] = buffer[(u + pos + size) % bufferSize];
 
         // Adjust the new write position
-        w = (W - size) & sm1;
+        w = wrap(W - size);
 
         // We can split the packets in 2 cases: before or after the packet to remove.
         // We'll iterate each packet and decide if we need to move it (it's after the packet to remove)
@@ -175,9 +178,9 @@ struct Impl
                 PacketBookmark & iter = packets[j];
                 if (iter.pos == end)
                 {
-                    end = (iter.pos + iter.size) & sm1;
+                    end = wrap(iter.pos + iter.size);
                     iter.pos = pos;
-                    pos = (iter.pos + iter.size) & sm1;
+                    pos = wrap(iter.pos + iter.size);
                     continueSearching = true;
                     break;
                 }
@@ -192,7 +195,7 @@ struct Impl
         {
             const PacketBookmark & i = packets[j];
             if (!i.ID) continue;
-            const uint32 end = (i.pos + i.size) & sm1;
+            const uint32 end = wrap(i.pos + i.size);
             if (end == w) continue;
             // Find if any packet starts with the next slot
             bool found = false;
@@ -215,7 +218,7 @@ struct Impl
         return true;
     }
 
-    Impl(size_t size, uint8 * buffer, uint8 packetsCount, PacketBookmark * packets) : r(0), w(0), sm1(size - 1), buffer(buffer), packets(packets), packetsCount(packetsCount) {}
+    Impl(size_t size, uint8 * buffer, uint8 packetsCount, PacketBookmark * packets) : r(0), w(0), bufferSize((uint32)size), buffer(buffer), packets(packets), packetsCount(packetsCount) {}
 };
 
 static unsigned long next = 1;
@@ -233,7 +236,7 @@ void mysrand(unsigned int seed) {
 
 int main(int argc, char ** argv)
 {
-    const uint32 bufSize = 2048 * 4;
+    const uint32 bufSize = 2048 * 4 + 1; // Deliberately NOT a power of 2 to exercise the general wrap path
     const uint8 packetsCount = 4;
 
     // Create the instance
